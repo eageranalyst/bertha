@@ -88,7 +88,8 @@ def add_hosted(settings: Settings, provider: str, model_id: str) -> dict[str, An
     if offered is None:
         raise ValueError(f"{providers.label(settings, provider)} doesn't offer {model_id}")
     key = key_for(model_id)
-    if any(m["key"] == key for m in registered):
+    # "auto" is the pickers' value for routed per turn, so openrouter/auto can't have it.
+    if key == "auto" or any(m["key"] == key for m in registered):
         key = f"{provider}-{key}"
     if any(m["key"] == key for m in registered):
         raise ValueError(f"a model named {key} is already registered")

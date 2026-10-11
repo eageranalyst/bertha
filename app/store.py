@@ -343,6 +343,14 @@ def _add_missing_session_columns(conn: sqlite3.Connection) -> None:
     if "review_fix_pending" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}:
         # 1 while Bertha's next turn is fixing QC's findings: its push gets reviewed again.
         conn.execute("ALTER TABLE sessions ADD COLUMN review_fix_pending INTEGER NOT NULL DEFAULT 0")
+    # A model registered as "auto" (openrouter/auto, before the name was
+    # reserved) looked like the pickers' "routed per turn", so it couldn't be chosen.
+    auto = conn.execute("SELECT provider FROM models WHERE key = 'auto'").fetchone()
+    if auto and not conn.execute("SELECT 1 FROM models WHERE key = ?", (f"{auto[0]}-auto",)).fetchone():
+        renamed = f"{auto[0]}-auto"
+        conn.execute("UPDATE models SET key = ? WHERE key = 'auto'", (renamed,))
+        conn.execute("UPDATE sessions SET model = ? WHERE model = 'auto'", (renamed,))
+        conn.execute("UPDATE schedules SET model = ? WHERE model = 'auto'", (renamed,))
     repo_cols = {row[1] for row in conn.execute("PRAGMA table_info(repos)").fetchall()}
     if "auto_review" not in repo_cols:
         # 1: QC reviews a session's pull request once Bertha first pushes to it.
