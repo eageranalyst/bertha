@@ -1016,13 +1016,18 @@ class Scheduler:
             f"base branch {base} (diff it against origin/{base}).\n\n"
             f"The task it was built for:\n\n{self._original_task(session)}"
         )
+        # A different family from the author's, so the review doesn't share its blind spots.
+        reviewer, why = model_registry.pick_reviewer(session.get("model"))
         review_id = store.create_session(
             session_type="code", repo=session["repo"], title=f"Review of PR #{session['pr_number']}",
-            branch_name=session["branch_name"], pending_message=prompt, model=self._reviewer_model(session),
+            branch_name=session["branch_name"], pending_message=prompt,
+            model=reviewer["key"] if reviewer else session.get("model"),
             model_pinned=True, dry_run=True,
         )
         store.update_session(review_id, review_of=session["id"])
         store.append_log(review_id, "system", f"Started by {by}: QC reviews PR #{session['pr_number']}")
+        if reviewer:
+            store.append_log(review_id, "system", f"Reviewing on {reviewer['key']}: {why}")
         store.append_log(review_id, "user_message", prompt)
         review = store.get_session(review_id) or {}
         store.update_session(session["id"], review_session_id=review_id,
@@ -1030,19 +1035,6 @@ class Scheduler:
         store.append_log(session["id"], "system",
                          f"QC is reviewing PR #{session['pr_number']} in session {review.get('ref')} ({by})")
         return review
-
-    def _reviewer_model(self, session: dict[str, Any]) -> str | None:
-        """For a second opinion, the strongest enabled model that didn't write
-        the change, as long as it's no weaker than the one that did; otherwise
-        the strongest enabled model, which may be the same one (the review is
-        still its own session and conversation)."""
-        order = {"strong": 0, "standard": 1, "light": 2}
-        enabled = sorted((m for m in store.list_models() if m["enabled"]), key=lambda m: order.get(m["tier"], 3))
-        author = next((m for m in enabled if m["key"] == session.get("model")), None)
-        floor = order.get(author["tier"], 3) if author else 3
-        others = [m for m in enabled if m["key"] != session.get("model") and order.get(m["tier"], 3) <= floor]
-        chosen = (others or enabled or [None])[0]
-        return chosen["key"] if chosen else session.get("model")
 
     def _after_review(self, review: dict[str, Any], logs: str) -> None:
         """Posts QC's findings on the reviewed PR, and sets Bertha to fix them."""

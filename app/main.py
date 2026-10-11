@@ -960,6 +960,28 @@ def api_update_settings(body: dict[str, Any]):
     return agent_settings.describe()
 
 
+class ReviewersIn(BaseModel):
+    # Model keys; null or "" is Auto.
+    reviewer_model: str | None = None
+    reviewer_backup_model: str | None = None
+
+
+@app.get("/api/reviewers")
+def api_get_reviewers():
+    """Which models QC reviews on, set on the Models page."""
+    return model_registry.reviewer_choices()
+
+
+@app.put("/api/reviewers")
+def api_set_reviewers(body: ReviewersIn):
+    values = body.model_dump()
+    for key in values.values():
+        if key and not store.get_model(key):
+            raise HTTPException(400, f"{key} isn't a registered model")
+    store.set_settings_values({k: v or "" for k, v in values.items()})
+    return model_registry.reviewer_choices()
+
+
 @app.get("/api/models")
 def api_list_models():
     # usable: enabled, and its provider is still set up in .env, so it can be chosen.

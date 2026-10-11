@@ -236,8 +236,14 @@ anyone else reviews it (`start_review` and `_after_review` in
 `app/scheduler.py`).
 
 - **Its own session.** A review is a new session, for independence: its own
-  container, conversation and, where there's one at least as strong, a
-  different model from the one that wrote the change. It checks out the pull
+  container, conversation and model. The model is of a different family from
+  the one that wrote the change (not a second Qwen reviewing a Qwen's work),
+  since models of one family tend to miss the same mistakes
+  (`pick_reviewer` in `app/models.py`). Settings > Code review sets a preferred
+  and a backup reviewer; either is skipped when it wrote the change or is of
+  the author's family. On Auto, or when neither fits, it's the strongest
+  model of another family, then a light one, then one of the same family.
+  The review session logs which model it ran on and why. It checks out the pull
   request's branch read-only (it can't push, comment or change GitHub) and
   follows the built-in `bertha-review` skill: trace every changed function
   hunk by hunk, including what removed code used to handle and what happens on

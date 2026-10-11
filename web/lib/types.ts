@@ -143,6 +143,12 @@ export interface AgentSetting {
   maximum: number;
 }
 
+/** Which models QC reviews pull requests on, by model key; null is Auto. */
+export interface Reviewers {
+  reviewer_model: string | null;
+  reviewer_backup_model: string | null;
+}
+
 /** A model Bertha can run sessions on, from the local server or a hosted provider. */
 export interface Model {
   key: string;

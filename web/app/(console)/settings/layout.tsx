@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 const SUBTABS = [
   { href: "/settings/agent", label: "Agent" },
   { href: "/settings/models", label: "Models" },
+  { href: "/settings/review", label: "Code review" },
   { href: "/settings/security", label: "Security checkup" },
 ];
 

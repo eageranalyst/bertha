@@ -25,6 +25,23 @@ EMBEDDING_RE = re.compile(r"embed", re.IGNORECASE)
 SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)b(?![a-z])", re.IGNORECASE)
 # Hosted models rarely say their size, but their names say their class.
 LIGHT_NAME_RE = re.compile(r"(?<![a-z])(?:haiku|mini|nano|flash|lite|small)(?![a-z])")
+# Model families, by name: models of one family were trained alike, so they
+# tend to miss the same mistakes. The first match in a model's id wins.
+FAMILIES = (
+    ("claude", re.compile(r"claude")),
+    ("openai", re.compile(r"gpt|(?<![a-z0-9])o[1-9](?![0-9])")),
+    ("google", re.compile(r"gemini|gemma")),
+    ("qwen", re.compile(r"qwen|qwq")),
+    ("llama", re.compile(r"llama")),
+    ("deepseek", re.compile(r"deepseek")),
+    ("mistral", re.compile(r"mistral|mixtral|codestral|devstral|magistral")),
+    ("phi", re.compile(r"(?<![a-z])phi")),
+    ("glm", re.compile(r"glm")),
+    ("kimi", re.compile(r"kimi")),
+    ("grok", re.compile(r"grok")),
+)
+# Where the reviewer choices on the Models page are stored (store settings); "" is Auto.
+REVIEWER_SETTINGS = ("reviewer_model", "reviewer_backup_model")
 STRONG_NAME_RE = re.compile(r"(?<![a-z])(?:opus|pro|reasoner|large|max)(?![a-z])|\bo[134]\b")
 
 
@@ -173,3 +190,62 @@ def resolve(settings: Settings, session_model: str | None) -> dict[str, Any] | N
         if chosen and providers.usable(chosen):
             return chosen
     return default_model(settings)
+
+
+def family(model: dict[str, Any]) -> str:
+    """The model's family ("qwen", "claude"): from its name, else its publisher
+    ("openrouter" for openrouter/auto), else its provider."""
+    model_id = model["model_id"].lower()
+    for name, pattern in FAMILIES:
+        if pattern.search(model_id):
+            return name
+    return model_id.split("/")[0] if "/" in model_id else model["provider"]
+
+
+def reviewer_choices() -> dict[str, str | None]:
+    """The preferred and backup reviewers set on the Models page; None is Auto."""
+    stored = store.get_settings_values()
+    return {key: stored.get(key) or None for key in REVIEWER_SETTINGS}
+
+
+def pick_reviewer(author_key: str | None) -> tuple[dict[str, Any] | None, str]:
+    """The model to review a change written on `author_key`, and why. The
+    preferred reviewer, then the backup, unless it wrote the change or is of
+    the same family; otherwise a model of another family, strongest first.
+    A light model is a last resort, and the author itself only when nothing
+    else is enabled."""
+    enabled = [m for m in store.list_models() if providers.usable(m)]
+    author = next((m for m in enabled if m["key"] == author_key), None) or store.get_model(author_key or "")
+    author_family = family(author) if author else None
+    skipped = []
+    for setting, label in zip(REVIEWER_SETTINGS, ("preferred", "backup")):
+        key = reviewer_choices()[setting]
+        if not key:
+            continue
+        chosen = next((m for m in enabled if m["key"] == key), None)
+        if chosen is None:
+            skipped.append(f"the {label} reviewer {key} isn't enabled")
+        elif chosen["key"] == author_key:
+            skipped.append(f"the {label} reviewer {key} wrote the change")
+        elif family(chosen) == author_family:
+            skipped.append(f"the {label} reviewer {key} is the same family ({author_family}) as the author")
+        else:
+            return chosen, f"the {label} reviewer" + (f" ({'; '.join(skipped)})" if skipped else "")
+
+    def rank(m: dict[str, Any]) -> tuple:
+        return (m["key"] == author_key, m["tier"] == "light", family(m) == author_family,
+                -TIERS.index(m["tier"]) if m["tier"] in TIERS else 0, preference(m))
+
+    candidates = sorted(enabled, key=rank)
+    if not candidates:
+        return None, "no model is enabled"
+    chosen = candidates[0]
+    if chosen["key"] == author_key:
+        why = "no other model is enabled, so the author reviews its own change"
+    elif family(chosen) == author_family:
+        why = f"no model of another family can review, so another {author_family} model does"
+    elif chosen["tier"] == "light":
+        why = "only a light model of another family is enabled"
+    else:
+        why = f"the strongest model of another family than the author ({author_family or 'unknown'})"
+    return chosen, why + (f"; {'; '.join(skipped)}" if skipped else "")

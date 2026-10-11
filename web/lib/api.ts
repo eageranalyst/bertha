@@ -8,6 +8,7 @@ import type {
   Model,
   OfferedModel,
   ProvidersInfo,
+  Reviewers,
   RepoMetadata,
   RepoSkill,
   Repo,
@@ -156,6 +157,9 @@ export const api = {
   removeModel: (key: string) =>
     request<{ ok: boolean }>(`/api/models/${encodeURIComponent(key)}`, { method: "DELETE" }),
   listProviders: () => request<ProvidersInfo>("/api/providers"),
+  getReviewers: () => request<Reviewers>("/api/reviewers"),
+  setReviewers: (values: Reviewers) =>
+    request<Reviewers>("/api/reviewers", { method: "PUT", body: JSON.stringify(values) }),
   providerModels: (provider: string) =>
     request<OfferedModel[]>(`/api/providers/${encodeURIComponent(provider)}/models`),
 
