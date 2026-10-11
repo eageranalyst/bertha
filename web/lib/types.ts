@@ -33,6 +33,9 @@ export interface Session {
   model: string | null;
   /** 1 when the user chose the model; 0 when routing picks it per turn. */
   model_pinned: number;
+  /** The model a hosted provider says answered the latest turn, when a router
+   * (like openrouter/auto) picked one other than `model`. */
+  served_model: string | null;
   /** 1 when the last turn failed, so the next one is routed up a tier. */
   last_turn_failed: number;
   /** 1 when the agent has Bertha's GitHub tools for the session's repo. */

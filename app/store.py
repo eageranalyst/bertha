@@ -343,6 +343,10 @@ def _add_missing_session_columns(conn: sqlite3.Connection) -> None:
     if "review_fix_pending" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}:
         # 1 while Bertha's next turn is fixing QC's findings: its push gets reviewed again.
         conn.execute("ALTER TABLE sessions ADD COLUMN review_fix_pending INTEGER NOT NULL DEFAULT 0")
+    if "served_model" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}:
+        # The model a hosted provider says answered this turn, when it isn't the
+        # one asked for (a router like openrouter/auto picks one). Null otherwise.
+        conn.execute("ALTER TABLE sessions ADD COLUMN served_model TEXT")
     # A model registered as "auto" (openrouter/auto, before the name was
     # reserved) looked like the pickers' "routed per turn", so it couldn't be chosen.
     auto = conn.execute("SELECT provider FROM models WHERE key = 'auto'").fetchone()
@@ -532,6 +536,7 @@ def list_sessions(status: str | None = None) -> list[dict[str, Any]]:
 
 
 _ALLOWED_FIELDS = {
+    "served_model",
     "repo",
     "issue_number",
     "title",

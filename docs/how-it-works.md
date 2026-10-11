@@ -446,6 +446,13 @@ streams the reply back. Anthropic is reached through its own API, which keeps
 prompt caching; the rest through the OpenAI API. Ask sessions, routing and
 note-writing call providers from the host. Wiki builds use local models only.
 
+When the model that answered isn't the one asked for, as when
+`openrouter/auto` routes a turn, the one the provider names in its reply is
+noted (by the relay for code turns, by the Ask call itself for Ask turns):
+the chat gets an "Answered by …" line, and the session's header shows it
+after an arrow. It's cleared at the start of each turn, so the header always
+describes the latest one.
+
 A session is created on a model: pick one on the New session page, or it
 gets the default (`FACTORY_DEFAULT_MODEL` if set, otherwise the strongest
 enabled model). Code sessions write every enabled model into OpenCode's

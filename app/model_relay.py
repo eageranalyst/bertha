@@ -10,6 +10,8 @@ container, and an agent can't run up a bill on a model nobody chose.
 
 import json
 import logging
+import re
+from collections.abc import AsyncIterator
 
 import httpx
 from fastapi import APIRouter, Request
@@ -30,6 +32,12 @@ PASS_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 # Response headers passed back; transfer framing is the relay's own.
 RETURN_HEADERS = ("content-type", "retry-after", "request-id", "x-request-id")
 
+# Where the provider names the model that answered: the top of a JSON reply,
+# each streamed chunk, or Anthropic's message_start.
+SERVED_MODEL = re.compile(rb'"model"\s*:\s*"([^"]+)"')
+# How far into a reply to look for it before giving up.
+SERVED_MODEL_SCAN = 64 * 1024
+
 _client: httpx.AsyncClient | None = None
 
 
@@ -38,6 +46,27 @@ def _http() -> httpx.AsyncClient:
     if _client is None:
         _client = httpx.AsyncClient(timeout=TIMEOUT)
     return _client
+
+
+async def _noting_served_model(chunks: AsyncIterator[bytes], session_id: int,
+                               asked_for: str) -> AsyncIterator[bytes]:
+    """Passes the reply on as it arrives, and records on the session the model
+    the provider says answered when that isn't the one asked for -- what a
+    router like openrouter/auto chose."""
+    head = b""
+    async for chunk in chunks:
+        if head is not None:
+            head += chunk
+            match = SERVED_MODEL.search(head)
+            if match or len(head) > SERVED_MODEL_SCAN:
+                head = None
+                served = match.group(1).decode(errors="replace") if match else None
+                if served and served != asked_for:
+                    session = store.get_session(session_id)
+                    if session and session.get("served_model") != served:
+                        store.update_session(session_id, served_model=served)
+                        store.append_log(session_id, "system", f"Answered by {served}")
+        yield chunk
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -49,7 +78,8 @@ def _error(status: int, message: str) -> JSONResponse:
 async def relay(provider: str, path: str, request: Request) -> Response:
     key = (request.headers.get("x-api-key")
            or request.headers.get("authorization", "").removeprefix("Bearer ").strip())
-    if not key or not store.get_grant(key):
+    grant = store.get_grant(key) if key else None
+    if not grant:
         return _error(401, "invalid or revoked key")
     settings = get_settings()
     if not providers.is_hosted(provider) or not providers.configured(settings, provider):
@@ -75,8 +105,11 @@ async def relay(provider: str, path: str, request: Request) -> Response:
     except httpx.HTTPError as exc:
         logger.warning("model relay to %s failed: %s", provider, exc)
         return _error(502, f"couldn't reach {providers.label(settings, provider)}: {exc}")
+    chunks = response.aiter_raw()
+    if response.status_code == 200:
+        chunks = _noting_served_model(chunks, grant["session_id"], model_id)
     return StreamingResponse(
-        response.aiter_raw(),
+        chunks,
         status_code=response.status_code,
         headers={k: v for k, v in response.headers.items() if k.lower() in RETURN_HEADERS},
         background=BackgroundTask(response.aclose),

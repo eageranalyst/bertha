@@ -451,6 +451,7 @@ class Scheduler:
             status="running",
             pending_message=None,
             turn_count=session["turn_count"] + 1,
+            served_model=None,
         )
         client = httpx.Client(timeout=180.0)
         with self._lock:
@@ -489,13 +490,15 @@ class Scheduler:
         saved_at = 0.0
         model_id = model["model_id"] if model else self.settings.local_model_id
         url, headers, extra = providers.chat_target(self.settings, model)
+        # The model the provider says answered, which a router like openrouter/auto picks.
+        served: list[str] = []
         try:
             with client.stream(
                 "POST", url, headers=headers,
                 json={"model": model_id, "messages": messages, "stream": True, **extra},
             ) as resp:
                 resp.raise_for_status()
-                for delta in _stream_deltas(resp.iter_lines()):
+                for delta in _stream_deltas(resp.iter_lines(), served):
                     text += delta
                     if log_id is None:
                         log_id = store.append_log(session_id, "ask_response", text)
@@ -507,6 +510,9 @@ class Scheduler:
                 store.append_log(session_id, "ask_response", text)
             else:
                 store.set_log_content(log_id, text)
+            if served and served[0] != model_id:
+                store.update_session(session_id, served_model=served[0])
+                store.append_log(session_id, "system", f"Answered by {served[0]}")
             self._settle(session_id, "idle", "replied", last_activity_at=time.time())
         except Exception as exc:
             # Either a real failure, or stop_turn() closed the client out
@@ -541,6 +547,8 @@ class Scheduler:
             f"{self._opencode_provider_id(chosen)}/{chosen['key']}"
             if chosen else self.settings.opencode_model_ref
         )
+        # The relay fills this in again if a router picks another model this turn.
+        store.update_session(session["id"], served_model=None)
         github_env = self._github_tools_env(session)
         env = {
             "REPO": session["repo"] or "",
@@ -1328,9 +1336,10 @@ class Scheduler:
 ASK_SAVE_INTERVAL = 0.15
 
 
-def _stream_deltas(lines: Iterable[str]) -> Iterator[str]:
+def _stream_deltas(lines: Iterable[str], served: list[str] | None = None) -> Iterator[str]:
     """The text pieces of an OpenAI-style streamed chat completion: one
-    `data: {json}` server-sent event per chunk, ending with `data: [DONE]`."""
+    `data: {json}` server-sent event per chunk, ending with `data: [DONE]`.
+    The model the chunks name, the one that answered, is added to `served`."""
     for line in lines:
         if not line.startswith("data:"):
             continue
@@ -1338,9 +1347,12 @@ def _stream_deltas(lines: Iterable[str]) -> Iterator[str]:
         if payload == "[DONE]":
             return
         try:
-            choices = json.loads(payload).get("choices") or []
+            chunk = json.loads(payload)
         except ValueError:
             continue
+        if served is not None and not served and chunk.get("model"):
+            served.append(chunk["model"])
+        choices = chunk.get("choices") or []
         content = (choices[0].get("delta") or {}).get("content") if choices else None
         if content:
             yield content

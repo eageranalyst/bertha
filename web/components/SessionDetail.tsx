@@ -164,6 +164,7 @@ export function SessionDetail({
           <span className={`status status-${session.status}`}>{statusLabel(session.status)}</span>
           {session.repo ? ` · ${session.repo}` : " · no repo"}
           {` · ${pinned ? `${session.model} (pinned)` : `auto: ${session.model ?? "default"}`}`}
+          {session.served_model && ` → ${session.served_model}`}
           {` · ${session.turn_count} turn${session.turn_count === 1 ? "" : "s"}`}
           {` · ${fmtTime(session.last_activity_at)}`}
         </div>
