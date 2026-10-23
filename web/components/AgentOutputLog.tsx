@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { describeTool, failureReason, groupLabel, type ToolKind } from "@/lib/describeTool";
-import { parseAgentLog, type AgentLogSegment, type ToolEvent } from "@/lib/parseAgentLog";
+import { parseAgentLog, type AgentLogSegment, type ToolEvent, type TurnOutcome } from "@/lib/parseAgentLog";
 import { Markdown } from "./Markdown";
 import { MessageRow, MessageBubble } from "./ChatPrimitives";
 import { TodoChecklist, todoProgress } from "./TodoList";
@@ -66,6 +66,24 @@ export function AgentOutputLog({ content, time, qc = false }: { content: string;
           if (seg.kind === "plain") {
             return <pre className="console-block" key={i}>{seg.text}</pre>;
           }
+          if (seg.kind === "setup") {
+            return (
+              <details className="turn-marker" key={i}>
+                <summary>Set up the workspace</summary>
+                <pre className="console-block">{seg.text}</pre>
+              </details>
+            );
+          }
+          if (seg.kind === "run") {
+            return (
+              <div className="turn-marker" key={i}>
+                <span className="turn-marker-line">Continued, run {seg.run} on {seg.model}</span>
+              </div>
+            );
+          }
+          if (seg.kind === "outcome") {
+            return <OutcomeCard key={i} outcome={seg.outcome} />;
+          }
           if (seg.event.type === "compaction") {
             // OpenCode summarised the conversation to free up context. It's the
             // agent's own notes, not a reply, so it sits collapsed.
@@ -96,6 +114,37 @@ export function AgentOutputLog({ content, time, qc = false }: { content: string;
         })}
       </div>
     </MessageRow>
+  );
+}
+
+/** How the turn ended, in words; the marker lines it came from sit inside. */
+function OutcomeCard({ outcome }: { outcome: TurnOutcome }) {
+  return (
+    <div className={"turn-outcome" + (outcome.failed ? " turn-outcome-failed" : "")}>
+      <div className="turn-outcome-headline">
+        <svg viewBox="0 0 16 16" className="action-icon" aria-hidden="true">
+          {outcome.failed ? (
+            <><circle cx="8" cy="8" r="6" /><path d="M8 4.8v3.8M8 10.9v.3" /></>
+          ) : (
+            <><circle cx="8" cy="8" r="6" /><path d="M5.3 8.2l1.9 1.9 3.6-3.9" /></>
+          )}
+        </svg>
+        <span>{outcome.headline}</span>
+        {outcome.tokens !== undefined && (
+          <span className="turn-outcome-tokens">{outcome.tokens.toLocaleString()} tokens</span>
+        )}
+      </div>
+      {outcome.detail && <div className="turn-outcome-detail">{outcome.detail}</div>}
+      {outcome.notes.map((note) => (
+        <div className="turn-outcome-note" key={note}>
+          {note}
+        </div>
+      ))}
+      <details className="turn-outcome-raw">
+        <summary>Details</summary>
+        <pre className="console-block">{outcome.raw}</pre>
+      </details>
+    </div>
   );
 }
 

@@ -327,8 +327,11 @@ def _triage(client: httpx.Client, repo: str, issue: dict) -> dict:
         comments = _check(client.get(f"/repos/{repo}/issues/{issue['number']}/comments", params={"per_page": 100}))
         if comments:
             last = comments[-1]
+            # Bertha's own by its ID too: she may have posted it from another
+            # GitHub account (before the bot had its own, say).
+            own = last["id"] in store.own_comment_ids(repo, issue["number"])
             last_comment = {"author": last["user"]["login"], "at": last["created_at"],
-                            "by_bot": last["user"]["login"] == get_settings().github_bot_username}
+                            "by_bot": own or last["user"]["login"] == get_settings().github_bot_username}
     last_groomed = store.last_github_change(repo, issue["number"])
     updated = datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00")).timestamp()
     unchanged = last_groomed is not None and updated <= last_groomed + OWN_EDIT_SLACK_SECONDS
@@ -384,6 +387,7 @@ def _write(client: httpx.Client, grant: dict, name: str, args: dict) -> Any:
         return {"number": number, "updated": sorted(change), "issue": after}
 
     if name == "comment_issue":
+        _refuse_copied_comment(session_id, number, str(args["body"]))
         if not store.use_grant(grant["key"], "edit"):
             raise ToolError(f"this turn has used its {grant['max_edits']} GitHub edits")
         comment = _check(client.post(f"/repos/{repo}/issues/{number}/comments", json={"body": args["body"]}))
@@ -418,6 +422,29 @@ def _write(client: httpx.Client, grant: dict, name: str, args: dict) -> Any:
 
 
 # -- pull requests and CI ---------------------------------------------------
+
+# How alike two comments on different issues can be before the second is
+# refused: a comment is about its own issue, so a near copy of one posted on
+# another issue is a mistake (a model that lost track of which issue it's on).
+COPIED_COMMENT_RATIO = 0.8
+COPIED_COMMENT_MIN_CHARS = 120
+
+
+def _refuse_copied_comment(session_id: int, number: int, text: str) -> None:
+    import difflib
+
+    text = text.strip()
+    if len(text) < COPIED_COMMENT_MIN_CHARS:
+        return
+    for other, earlier in store.session_comments(session_id):
+        if other == number:
+            continue
+        if difflib.SequenceMatcher(None, text[:3000], earlier.strip()[:3000]).ratio() >= COPIED_COMMENT_RATIO:
+            raise ToolError(
+                f"refused: this comment is nearly the same as the one this turn posted on #{other}. "
+                f"A comment must be about #{number} itself: read #{number} with get_issue and write "
+                "one from it, or don't comment.")
+
 
 def _pr_number(grant: dict, number: Any) -> int:
     """The pull request a read tool means: the one named, else the session's own."""

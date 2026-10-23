@@ -92,6 +92,42 @@ fi
 mkdir -p "$HOME/factory"
 printf '%s\n' "${REPO_CONTEXT:-}" > "$HOME/factory/repo-context.md"
 
+# When the conversation fills, OpenCode has a model summarise it, and the
+# agent carries on from the summary alone. A weak summary can drop the task
+# itself, and the agent then asks what to work on. So the task, word for word,
+# is handed to every summary (this plugin).
+printf '%s\n' "${TASK_BRIEF:-}" > "$HOME/factory/task.md"
+mkdir -p "$HOME/.config/opencode/plugin"
+cat > "$HOME/.config/opencode/plugin/bertha-task.js" <<PLUGIN
+import { readFileSync } from "node:fs";
+
+export const BerthaTask = async () => ({
+  "experimental.session.compacting": async (_input, output) => {
+    let task = "";
+    try {
+      task = readFileSync("$HOME/factory/task.md", "utf8").trim();
+    } catch {}
+    if (!task) return;
+    output.context.push(
+      "The task this work is for, word for word. Name it under Objective (its issue number and title, " +
+        "and what it asks for), carry its requirements into Important Details, and judge Work State " +
+        "against it: the work is done when the task is, not when the conversation stops.\n\n<task>\n" +
+        task +
+        "\n</task>",
+    );
+  },
+});
+PLUGIN
+
+# With GitHub tools on to change any issue (a backlog groom, say), the main
+# agent only triages, hands each issue to a worker, and closes duplicates: it
+# can't read or change single issues itself, so its context stays small and
+# it can't confuse one issue with another. The workers have every tool.
+BUILD_PERMISSION=""
+if [ -n "${GITHUB_DELEGATE:-}" ]; then
+    BUILD_PERMISSION=', "permission": { "github_get_issue": "deny", "github_github_get": "deny", "github_update_issue": "deny", "github_comment_issue": "deny" }'
+fi
+
 cat > "$HOME/.config/opencode/opencode.jsonc" <<EOF
 {
   "\$schema": "https://opencode.ai/config.json",
@@ -99,7 +135,7 @@ cat > "$HOME/.config/opencode/opencode.jsonc" <<EOF
   "skills": { "paths": ["${HOME}/skills", "/data/repo/.claude/skills"] },
 ${MCP_BLOCK}
   "agent": {
-    "build": { "steps": ${AGENT_STEPS:-25} },
+    "build": { "steps": ${AGENT_STEPS:-25}${BUILD_PERMISSION} },
     "worker": {
       "mode": "subagent",
       "description": "Does one self-contained part of a larger task (one issue, one file, one module) in its own fresh context, then reports back briefly. Give it everything it needs in the prompt: the part to do, the rules to follow, and what to report.",
@@ -281,7 +317,8 @@ export PATH="/data/venv/bin:$PATH"
 # A turn runs the agent until it answers. A run can end early (a rejected
 # command stops OpenCode), so it is resumed in the same session, within the
 # limits from the Settings screen: continuations, the token budget, a
-# wall-clock timeout per run, and a stop if the same command is rejected twice.
+# wall-clock timeout for the whole turn (each run gets what's left of it), and
+# a stop if the same command is rejected twice.
 # A run that ends with an answer ends the turn.
 RESULT=/data/last_result.ndjson
 RUN_FILE=/data/run.ndjson
@@ -294,7 +331,14 @@ PREVIOUS_REJECTED=""
 PREVIOUS_LOOP=""
 STATE="unfinished"
 AGENT_EXIT=0
+TURN_DEADLINE=$(( $(date +%s) + ${AGENT_RUN_TIMEOUT_SECONDS:-900} ))
 while true; do
+    RUN_SECONDS=$(( TURN_DEADLINE - $(date +%s) ))
+    if [ "$RUN_SECONDS" -lt 60 ]; then
+        # Too little time left for a run to get anywhere.
+        echo "FACTORY_RUN_TIMED_OUT=1"
+        break
+    fi
     echo "=== Running agent (session ${SESSION:-<new>}, model $OPENCODE_MODEL, run $((CONTINUATIONS_USED + 1))) ==="
     : > "$RUN_FILE"
     # The events go to stdout as they happen (Bertha streams the container's
@@ -304,10 +348,10 @@ while true; do
     # run's steps retrying.
     set +e
     if [ -n "$SESSION" ]; then
-        timeout "${AGENT_RUN_TIMEOUT_SECONDS:-900}" "${AS_AGENT[@]}" opencode run "$MESSAGE_THIS_RUN" \
+        timeout "$RUN_SECONDS" "${AS_AGENT[@]}" opencode run "$MESSAGE_THIS_RUN" \
             -s "$SESSION" -m "$OPENCODE_MODEL" --format json | python3 /opt/factory/run_summary.py --watch "$RUN_FILE"
     else
-        timeout "${AGENT_RUN_TIMEOUT_SECONDS:-900}" "${AS_AGENT[@]}" opencode run "$MESSAGE_THIS_RUN" \
+        timeout "$RUN_SECONDS" "${AS_AGENT[@]}" opencode run "$MESSAGE_THIS_RUN" \
             -m "$OPENCODE_MODEL" --format json | python3 /opt/factory/run_summary.py --watch "$RUN_FILE"
     fi
     AGENT_EXIT=${PIPESTATUS[0]}
@@ -324,11 +368,19 @@ while true; do
     REJECTED=$(printf '%s\n' "$SUMMARY" | sed -n 's/^REJECTED=//p')
     LOOP=$(printf '%s\n' "$SUMMARY" | sed -n 's/^LOOP=//p')
     STEP_LIMIT=$(printf '%s\n' "$SUMMARY" | sed -n 's/^STEP_LIMIT=//p')
+    OUTPUT_CAP=$(printf '%s\n' "$SUMMARY" | sed -n 's/^OUTPUT_CAP=//p')
     TOKENS_USED=$((TOKENS_USED + ${TOKENS:-0}))
     echo "=== Run finished (exit $AGENT_EXIT, $STATE, ${TOKENS:-0} tokens; turn total $TOKENS_USED) ==="
 
     if [ "$AGENT_EXIT" -eq 124 ]; then
         echo "FACTORY_RUN_TIMED_OUT=1"
+        break
+    fi
+    if [ -n "$OUTPUT_CAP" ]; then
+        # It thought until it hit the output limit and never acted. Resuming
+        # has it think the same way again, so the turn ends here.
+        echo "FACTORY_OUTPUT_CAP=1"
+        STATE="unfinished"
         break
     fi
     if [ -n "$LOOP" ]; then

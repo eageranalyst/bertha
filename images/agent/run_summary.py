@@ -13,6 +13,8 @@ Printed as key=value lines for the entrypoint:
   LOOP=<what>       the agent kept failing on the same thing (see LoopWatch)
   STEP_LIMIT=1      the run used every step it had (AGENT_STEPS): OpenCode
                     then makes the model answer, but the work isn't finished
+  OUTPUT_CAP=1      the run's last step hit the model's output limit before it
+                    called a tool or said anything (it spent it all thinking)
 
 With --watch, it instead copies the event stream from stdin to stdout and the
 run file as it arrives, and stops the agent as soon as it starts looping, so a
@@ -111,6 +113,9 @@ def summarize(path: str) -> dict[str, str]:
     error = ""
     watch = LoopWatch()
     steps = 0
+    # Whether the current step has called a tool or written any text yet.
+    acted = False
+    output_cap = False
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
@@ -134,13 +139,18 @@ def summarize(path: str) -> dict[str, str]:
             error = str(message).replace("\n", " ")[:300]
         elif event.get("type") == "step_start":
             steps += 1
+            acted = False
+        elif event.get("type") == "text" and (part.get("text") or "").strip():
+            acted = True
         elif event.get("type") == "step_finish":
             last_reason = part.get("reason")
+            output_cap = last_reason == "length" and not acted
             usage = part.get("tokens") or {}
             step_input = int(usage.get("input") or 0)
             tokens += max(0, step_input - previous_input) + int(usage.get("output") or 0)
             previous_input = step_input
         elif event.get("type") == "tool_use":
+            acted = True
             state = part.get("state") or {}
             if state.get("status") == "error":
                 tool_input = state.get("input") or {}
@@ -159,6 +169,7 @@ def summarize(path: str) -> dict[str, str]:
         "CONTEXT": "1" if "context length" in error.lower() else "",
         "UNLOADABLE": "1" if "failed to load model" in error.lower() else "",
         "LOOP": watch.loop.replace("\n", " "),
+        "OUTPUT_CAP": "1" if output_cap else "",
         "STEP_LIMIT": "1" if 0 < int(os.environ.get("AGENT_STEPS") or 0) <= steps else "",
     }
 

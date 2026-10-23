@@ -69,6 +69,28 @@ async def _noting_served_model(chunks: AsyncIterator[bytes], session_id: int,
         yield chunk
 
 
+def _without_prefill(request: dict) -> bool:
+    """Turns a conversation that ends on an assistant message into one that
+    ends on a user message; True if it changed. OpenCode ends a run's last
+    allowed step with an assistant note ("maximum steps reached", asking for a
+    summary instead of tools), and newer models refuse a request that ends on
+    an assistant message. Said by the user, the note does the same job."""
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return False
+    content = last.get("content")
+    text_only = isinstance(content, str) or (
+        isinstance(content, list)
+        and all(isinstance(part, dict) and part.get("type") == "text" for part in content))
+    if not text_only:
+        return False
+    messages[-1] = {"role": "user", "content": content}
+    return True
+
+
 def _error(status: int, message: str) -> JSONResponse:
     # Shaped like both OpenAI's and Anthropic's errors, so OpenCode shows the message.
     return JSONResponse({"type": "error", "error": {"type": "relay_error", "message": message}}, status_code=status)
@@ -86,13 +108,16 @@ async def relay(provider: str, path: str, request: Request) -> Response:
         return _error(404, f"{provider} isn't set up in Bertha's .env")
     body = await request.body()
     try:
-        model_id = json.loads(body or b"{}").get("model")
-    except ValueError:
+        payload = json.loads(body or b"{}")
+        model_id = payload.get("model")
+    except (ValueError, AttributeError):
         return _error(400, "the request body isn't JSON")
     allowed = {m["model_id"] for m in store.list_models() if m["provider"] == provider and providers.usable(m)}
     if model_id not in allowed:
         return _error(403, f"{model_id} isn't an enabled {providers.label(settings, provider)} model in Bertha")
 
+    if _without_prefill(payload):
+        body = json.dumps(payload).encode()
     native = providers.BY_ID[provider].api == "anthropic" if provider in providers.BY_ID else False
     headers = {k: v for k, v in request.headers.items() if k.lower() in PASS_HEADERS}
     headers.update(providers.auth_headers(settings, provider, native=native))

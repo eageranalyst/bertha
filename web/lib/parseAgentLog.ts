@@ -53,7 +53,85 @@ export function isCompactionSummary(text: string): boolean {
   return text.startsWith("## Objective") && text.includes("## Work State") && text.includes("## Next Move");
 }
 
-export type AgentLogSegment = { kind: "plain"; text: string } | { kind: "event"; event: AgentEvent };
+/** How a turn ended, in words, from the entrypoint's FACTORY_* markers. */
+export interface TurnOutcome {
+  failed: boolean;
+  headline: string;
+  /** The error itself, when there is one (a provider's message, say). */
+  detail?: string;
+  notes: string[];
+  tokens?: number;
+  /** The marker lines and end-of-turn output it was read from. */
+  raw: string;
+}
+
+export type AgentLogSegment =
+  | { kind: "plain"; text: string }
+  | { kind: "event"; event: AgentEvent }
+  /** Cloning and installing, before the agent starts. */
+  | { kind: "setup"; text: string }
+  /** A continuation: the agent resumed in a further run. */
+  | { kind: "run"; run: number; model: string }
+  | { kind: "outcome"; outcome: TurnOutcome };
+
+const RUN_START_RE = /^=== Running agent \(session [^,]*, model (.+), run (\d+)\) ===$/;
+const RUN_END_RE = /^=== Run finished \(exit -?\d+, (\w+), (\d+) tokens; turn total (\d+)\) ===$/;
+const AGENT_END_RE = /^=== Agent finished \(exit -?\d+\) ===$/;
+const MARKER_RE = /^FACTORY_([A-Z_]+)=(.*)$/;
+
+/** The turn's outcome from its markers; null while it's still running. */
+export function turnOutcome(markers: Map<string, string>, tokens: number | undefined, raw: string[]): TurnOutcome | null {
+  if (!markers.has("DONE")) return null;
+  const has = (k: string) => markers.has(k);
+  const value = (k: string) => markers.get(k) ?? "";
+  const failed = has("AGENT_FAILED");
+  const notes: string[] = [];
+  let headline: string;
+  let detail: string | undefined;
+  if (failed) {
+    if (has("MODEL_ERROR")) {
+      headline = "Failed: the model provider returned an error";
+      detail = value("MODEL_ERROR");
+    } else if (has("MODEL_UNAVAILABLE")) {
+      headline = "Failed: the model server couldn't load the model";
+    } else if (has("CONTEXT_TOO_SMALL")) {
+      headline = "Failed: the model's context is too small for this turn";
+    } else if (has("RUN_TIMED_OUT")) {
+      headline = "Failed: the turn ran past its time limit";
+    } else if (has("OUTPUT_CAP")) {
+      headline = "Failed: the model spent its whole output allowance thinking, without acting";
+    } else if (has("SPEC_MISSING")) {
+      headline = "Failed: the agent didn't write the spec";
+    } else if (has("PUSH_FAILED")) {
+      headline = "Failed: couldn't push the branch to GitHub";
+      detail = value("PUSH_FAILED").trim() || undefined;
+    } else if (has("LOOP")) {
+      headline = "Failed: the agent kept retrying something that fails";
+      detail = value("LOOP");
+    } else if (has("STEP_LIMIT")) {
+      headline = "Failed: the agent ran out of steps before finishing";
+    } else {
+      headline = "Failed: the agent stopped with an error";
+    }
+    if (has("PUSHED")) notes.push("The changes it made were pushed to the branch, so nothing is lost.");
+  } else if (has("PR_NUMBER")) {
+    headline = `Finished: opened pull request #${value("PR_NUMBER")}`;
+  } else if (has("PUSHED")) {
+    headline = "Finished: pushed its changes to the branch";
+  } else if (has("DRY_RUN")) {
+    headline = "Finished";
+  } else if (has("NO_CHANGES")) {
+    headline = "Finished with no changes to push";
+  } else {
+    headline = "Finished";
+  }
+  if (has("STEP_LIMIT") && !headline.includes("steps")) notes.push("It used all its steps.");
+  if (has("CONTINUE_STOPPED")) notes.push(`Not continued further: ${value("CONTINUE_STOPPED")}.`);
+  if (has("PR_CREATE_FAILED")) notes.push("Couldn't open the pull request; the next turn tries again.");
+  if (has("SPEC_DISCARDED")) notes.push(`Changes outside the spec were discarded: ${value("SPEC_DISCARDED").trim()}`);
+  if (has("DEPS_FAILED")) notes.push(`Installing dependencies failed (${value("DEPS_FAILED")}).`);
+  return { failed, headline, detail, notes, tokens, raw: raw.join("\n") };
+}
 
 function toToolEvent(obj: any): ToolEvent {
   const part = obj?.part ?? {};
@@ -105,10 +183,17 @@ export function latestTodos(outputs: string[]): { todos: Todo[]; stale: boolean 
 export function parseAgentLog(raw: string): AgentLogSegment[] {
   const segments: AgentLogSegment[] = [];
   let plainBuffer: string[] = [];
+  // Before the first run starts, plain lines are workspace setup.
+  let started = false;
+  // After the last run, plain lines are the push and PR output.
+  let ended = false;
+  const markers = new Map<string, string>();
+  const endLines: string[] = [];
+  let tokens: number | undefined;
 
   function flushPlain() {
     const text = plainBuffer.join("\n").trim();
-    if (text) segments.push({ kind: "plain", text });
+    if (text) segments.push({ kind: started ? "plain" : "setup", text });
     plainBuffer = [];
   }
 
@@ -127,6 +212,11 @@ export function parseAgentLog(raw: string): AgentLogSegment[] {
       const type = (obj as { type?: string } | null)?.type;
       if (type === "step_start" || type === "step_finish") {
         continue; // noise, drop entirely
+      }
+      if (type === "error") {
+        // The model's error: the turn's outcome says it in words, with this inside.
+        endLines.push(trimmed);
+        continue;
       }
       if (type === "text") {
         const text = ((obj as { part?: { text?: string } }).part?.text ?? "").trim();
@@ -147,8 +237,42 @@ export function parseAgentLog(raw: string): AgentLogSegment[] {
       // nothing silently vanishes.
     }
 
+    const runStart = trimmed.match(RUN_START_RE);
+    if (runStart) {
+      flushPlain();
+      started = true;
+      const run = Number(runStart[2]);
+      if (run > 1) segments.push({ kind: "run", run, model: runStart[1].replace(/^[^/]+\//, "") });
+      continue;
+    }
+    const runEnd = trimmed.match(RUN_END_RE);
+    if (runEnd) {
+      tokens = Number(runEnd[3]);
+      endLines.push(trimmed);
+      continue;
+    }
+    const marker = trimmed.match(MARKER_RE);
+    if (marker) {
+      markers.set(marker[1], marker[2]);
+      endLines.push(trimmed);
+      continue;
+    }
+    if (AGENT_END_RE.test(trimmed)) {
+      flushPlain();
+      ended = true;
+      endLines.push(trimmed);
+      continue;
+    }
+    if (ended) {
+      endLines.push(line);
+      continue;
+    }
+
     plainBuffer.push(line);
   }
   flushPlain();
+  const outcome = turnOutcome(markers, tokens, endLines);
+  if (outcome) segments.push({ kind: "outcome", outcome });
+  else if (endLines.length) segments.push({ kind: started ? "plain" : "setup", text: endLines.join("\n") });
   return segments;
 }

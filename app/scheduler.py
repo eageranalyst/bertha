@@ -290,7 +290,9 @@ class Scheduler:
                                  scope=scope, max_pushes=limits["github_max_pushes"])
         base = self._tools_base()
         return {"GITHUB_TOOLS_URL": f"{base}/mcp", "GITHUB_TOOLS_KEY": key,
-                "CONTEXT_TOOLS_URL": f"{base}/context/mcp"}
+                "CONTEXT_TOOLS_URL": f"{base}/context/mcp",
+                # Free to change any issue: the main agent hands single issues to workers.
+                **({"GITHUB_DELEGATE": "1"} if scope == "full" else {})}
 
     def _tools_base(self) -> str:
         """The tools server (GitHub tools, context tools, model relay) as an agent container reaches it."""
@@ -557,6 +559,8 @@ class Scheduler:
             "PROMPT": spec_env.pop("message", prompt),
             "OPENCODE_SESSION_ID": session["harness_session_id"] or "",
             "OPENCODE_MODEL": opencode_model,
+            # Handed to every summary when the conversation is compacted, so the task survives it.
+            "TASK_BRIEF": self._task_brief(session, prompt),
             # What exists about the repo -- the wiki's summary and pages, saved
             # notes -- loaded as standing instructions (like CLAUDE.md); the
             # context tools read the rest.
@@ -694,6 +698,10 @@ class Scheduler:
             store.append_log(session["id"], "system",
                              "The agent finished without changing anything or giving an answer")
         step_limit = "FACTORY_STEP_LIMIT=1" in logs
+        output_cap = "FACTORY_OUTPUT_CAP=1" in logs
+        if output_cap:
+            store.append_log(session["id"], "system",
+                             "The model used its whole output allowance thinking, without acting or answering")
         # Only the first failure in a row is retried on another model.
         retry_allowed = not session.get("last_turn_failed")
         if "FACTORY_RUN_TIMED_OUT=1" in logs:
@@ -745,25 +753,43 @@ class Scheduler:
                 self._after_review(store.get_session(session["id"]) or session, logs)
             except Exception:
                 logger.exception("failed handling review session %s", session["id"])
-        elif session.get("review_fix_pending"):
-            self._after_review_fix(store.get_session(session["id"]) or session,
-                                   pushed=new_status == "pr_open" and "FACTORY_PUSHED=1" in logs)
-        elif new_status == "pr_open" and "FACTORY_PUSHED=1" in logs and self._auto_review_due(session):
-            try:
-                self.start_review(store.get_session(session["id"]) or session, by="automatic review")
-            except Exception:
-                logger.exception("failed starting a review for session %s", session["id"])
+        else:
+            if session.get("review_fix_pending") and new_status != "failed":
+                # Done with QC's findings, whether it pushed fixes or disputed
+                # them. A failed turn leaves them owed, for the next turn.
+                store.update_session(session["id"], review_fix_pending=0)
+            if new_status == "pr_open" and "FACTORY_PUSHED=1" in logs:
+                self._review_push(store.get_session(session["id"]) or session)
         if new_status == "failed" and "FACTORY_CONTEXT_TOO_SMALL=1" in logs:
             self._retry_on_another_model(
                 store.get_session(session["id"]),
                 "its context is too small for this turn",
                 "Pick a bigger model, or load this one with a larger context in the model server.",
             )
+        elif new_status == "failed" and "FACTORY_MODEL_ERROR=Error rendering prompt" in logs:
+            self._retry_on_another_model(
+                store.get_session(session["id"]),
+                "the model server couldn't fit this conversation into its prompt template",
+                "Pick another model, or load a version of this one with a fixed template.",
+            )
         elif new_status == "failed" and "FACTORY_MODEL_UNAVAILABLE=1" in logs:
             self._retry_on_another_model(
                 store.get_session(session["id"]),
                 "the model server couldn't load it",
                 "Pick a model that's loaded, or free memory in the model server.",
+            )
+        elif new_status == "failed" and "FACTORY_RUN_TIMED_OUT=1" in logs and retry_allowed:
+            self._retry_on_another_model(
+                store.get_session(session["id"]),
+                "it ran past the time limit",
+                "Send a message to try again, pick a faster model, or raise the turn timeout in Settings > Agent.",
+                too_slow=True,
+            )
+        elif new_status == "failed" and output_cap and retry_allowed:
+            self._retry_on_another_model(
+                store.get_session(session["id"]),
+                "it spent its whole output allowance thinking and never acted",
+                "Send a message to try again, or pick another model.",
             )
         elif new_status == "failed" and (silent or loop or step_limit) and retry_allowed:
             self._retry_on_another_model(
@@ -773,9 +799,12 @@ class Scheduler:
                 "Send a message to try again, or pick another model.",
             )
 
-    def _retry_on_another_model(self, session: dict[str, Any], problem: str, advice: str) -> None:
+    def _retry_on_another_model(self, session: dict[str, Any], problem: str, advice: str,
+                                too_slow: bool = False) -> None:
         """A turn whose model couldn't take the request, or that went nowhere
         on it, is run again on another model, excluding the one that failed.
+        A turn that ran out of time (`too_slow`) moves to a hosted model when
+        one can take it, since another local model would likely be as slow.
         A pinned session isn't moved; the failure says why instead.
         """
         failed_model = session["model"]
@@ -791,6 +820,10 @@ class Scheduler:
         # Every model that already failed this prompt is out, not only the
         # latest, so retries run out rather than going round in a loop.
         exclude = models_failed_on_prompt(session["id"]) | frozenset({failed_model} if failed_model else ())
+        if too_slow:
+            usable = [m for m in store.list_models() if providers.usable(m) and m["key"] not in exclude]
+            if any(providers.is_hosted(m["provider"]) for m in usable):
+                exclude |= {m["key"] for m in usable if not providers.is_hosted(m["provider"])}
         chosen, _reason = route_turn(self.settings, {**session, "last_turn_failed": 1}, task, exclude=exclude)
         if chosen is None or chosen["key"] == failed_model:
             store.append_log(
@@ -985,12 +1018,34 @@ class Scheduler:
         parent = store.get_session(session["review_of"]) or {}
         return {"PERSONA_FILE": "QC.md", "REVIEW_OF_PR": str(parent.get("pr_number") or "")}
 
-    def _auto_review_due(self, session: dict[str, Any]) -> bool:
-        """Once per session, after Bertha first pushes to its PR, when the
-        repo has automatic review on. Her fixes aren't re-reviewed."""
+    def _review_push(self, session: dict[str, Any]) -> None:
+        """QC reviews each push to the PR, when the repo has automatic review
+        on: the first, Bertha's fixes for QC's findings, and anything else
+        she pushes after. Up to MAX_REVIEW_ROUNDS reviews, since each fix can
+        bring its own bugs but the loop has to end; past that, or while a
+        review is still running, the chat says these changes weren't reviewed.
+        A spec waiting for approval isn't reviewed."""
         repo = store.get_repo_by_name(session["repo"]) if session.get("repo") else None
-        return bool(repo and repo.get("auto_review") and not session.get("reviews_run")
-                    and not session.get("dry_run") and session.get("spec_phase") not in ("drafting", "review"))
+        if not (repo and repo.get("auto_review")) or session.get("dry_run") \
+                or session.get("spec_phase") in ("drafting", "review"):
+            return
+        rounds = session.get("reviews_run") or 0
+        if rounds >= MAX_REVIEW_ROUNDS:
+            store.append_log(session["id"], "system",
+                             f"QC has reviewed PR #{session['pr_number']} {rounds} times, the most it does "
+                             "automatically, so these changes aren't reviewed. Run code review for another pass.")
+            return
+        if self.review_in_progress(session):
+            store.append_log(session["id"], "system",
+                             "QC is still reviewing an earlier push, so these changes may not be in its "
+                             "review. Run code review again once it's done.")
+            return
+        by = "automatic review" if rounds == 0 else \
+            f"review of Bertha's latest changes, round {rounds + 1} of {MAX_REVIEW_ROUNDS}"
+        try:
+            self.start_review(session, by=by)
+        except Exception:
+            logger.exception("failed starting a review for session %s", session["id"])
 
     def review_in_progress(self, session: dict[str, Any]) -> bool:
         review = store.get_session(session["review_session_id"]) if session.get("review_session_id") else None
@@ -1064,25 +1119,6 @@ class Scheduler:
         store.set_pending_message(parent["id"], f"{pending}\n\n{message}" if pending else message)
         store.update_session(parent["id"], review_fix_pending=1)
         store.append_log(parent["id"], "review_findings", message)
-
-    def _after_review_fix(self, session: dict[str, Any], pushed: bool) -> None:
-        """Bertha's turn fixing QC's findings has finished. A pushed fix is
-        reviewed again, up to MAX_REVIEW_ROUNDS reviews, since a fix can
-        bring its own bugs; a turn that pushed nothing (she disputed the
-        findings, say) isn't."""
-        store.update_session(session["id"], review_fix_pending=0)
-        if not pushed:
-            return
-        rounds = session.get("reviews_run") or 0
-        if rounds >= MAX_REVIEW_ROUNDS:
-            store.append_log(session["id"], "system",
-                             f"QC has reviewed PR #{session['pr_number']} {rounds} times, so Bertha's latest fixes "
-                             "aren't reviewed again automatically. Run code review for another pass.")
-            return
-        try:
-            self.start_review(session, by=f"re-review of Bertha's fixes, round {rounds + 1} of {MAX_REVIEW_ROUNDS}")
-        except Exception:
-            logger.exception("failed re-reviewing session %s", session["id"])
 
     # -- agent context: notes from sessions, wiki freshness (app/agent_context.py)
 
@@ -1167,6 +1203,14 @@ class Scheduler:
                     logger.info("rebuilding the out-of-date wiki for %s (%s)", repo, index.get("dirty_reason"))
 
     # -- spec-first sessions (app/specs.py) -----------------------------
+
+    def _task_brief(self, session: dict[str, Any], prompt: str) -> str:
+        """The session's task, and this turn's message when it adds something
+        ("resume" or a PR comment, say)."""
+        task = self._original_task(session)
+        if prompt.strip() and prompt.strip() != task.strip():
+            return f"{task}\n\nThis turn's message:\n{prompt}"
+        return task
 
     def _original_task(self, session: dict[str, Any]) -> str:
         first = next((l for l in store.list_logs(session["id"]) if l["kind"] == "user_message"), None)

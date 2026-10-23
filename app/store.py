@@ -1172,6 +1172,37 @@ def last_github_change(repo: str, issue_number: int) -> float | None:
         return row["at"] if row else None
 
 
+def own_comment_ids(repo: str, issue_number: int) -> set[int]:
+    """The comments Bertha posted on this issue, under whichever GitHub
+    account she used at the time."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT after_json FROM tool_calls WHERE repo = ? AND issue_number = ? AND ok = 1 AND after_json IS NOT NULL",
+            (repo, issue_number),
+        ).fetchall()
+    ids = set()
+    for row in rows:
+        try:
+            comment_id = (json.loads(row["after_json"]) or {}).get("comment_id")
+        except (ValueError, AttributeError):
+            continue
+        if comment_id:
+            ids.add(int(comment_id))
+    return ids
+
+
+def session_comments(session_id: int) -> list[tuple[int, str]]:
+    """(issue number, text) of each comment this session posted on an issue."""
+    texts = []
+    for call in list_tool_calls(session_id):
+        if not call["ok"] or call["undone_at"] or call["tool"] not in ("comment_issue", "close_issue"):
+            continue
+        text = (call["args"] or {}).get("body") or (call["args"] or {}).get("comment")
+        if text:
+            texts.append((call["issue_number"], str(text)))
+    return texts
+
+
 def mark_tool_call_undone(call_id: int) -> None:
     with _connect() as conn:
         conn.execute("UPDATE tool_calls SET undone_at = ? WHERE id = ?", (time.time(), call_id))

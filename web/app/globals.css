@@ -685,6 +685,36 @@ a:hover { text-decoration: underline; }
 .runs-table th, .runs-table td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border-soft); }
 .runs-table th { color: var(--text-faint); font-weight: 500; font-size: 11.5px; }
 .runs-note { color: var(--text-dim); }
+/* Setup and continuations: quiet dividers, like the compaction marker. */
+.turn-marker { margin: 2px 0; font-size: 12px; color: var(--text-faint); }
+.turn-marker summary, .turn-marker-line { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; }
+.turn-marker-line { cursor: default; }
+.turn-marker summary::-webkit-details-marker { display: none; }
+.turn-marker summary::before, .turn-marker-line::before { content: ""; flex: 0 0 18px; height: 1px; background: var(--border); }
+.turn-marker summary::after, .turn-marker-line::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.turn-marker[open] > .console-block { margin-top: 6px; }
+
+/* How a turn ended: the last thing in it, and plain about failure. */
+.turn-outcome {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ok);
+  background: var(--bg-raised);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.turn-outcome-failed { border-left-color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border); }
+.turn-outcome-headline { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text); }
+.turn-outcome-headline .action-icon { stroke: var(--ok); }
+.turn-outcome-failed .turn-outcome-headline .action-icon { stroke: var(--danger); }
+.turn-outcome-tokens { margin-left: auto; font-weight: 400; font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
+.turn-outcome-detail { color: var(--text); overflow-wrap: anywhere; }
+.turn-outcome-note { color: var(--text-dim); font-size: 12.5px; }
+.turn-outcome-raw { font-size: 11.5px; color: var(--text-faint); }
+.turn-outcome-raw summary { cursor: pointer; }
+.turn-outcome-raw[open] > .console-block { margin-top: 4px; }
+
 .compaction-marker { margin: 6px 0; font-size: 12px; color: var(--text-faint); }
 .compaction-marker summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; }
 .compaction-marker summary::before { content: ""; flex: 0 0 18px; height: 1px; background: var(--border); }

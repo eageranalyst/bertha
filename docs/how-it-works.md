@@ -256,13 +256,16 @@ anyone else reviews it (`start_review` and `_after_review` in
   to fix, or to explain in her report if one is wrong. A clean review is
   posted as a pass.
 - **When.** Each session with a PR has a **Run code review** button. Turn on
-  **Code review** on a repo's Metadata tab to have QC review every session's
-  PR automatically when Bertha first pushes to it.
-- **Fixes are re-reviewed.** A fix can bring its own bugs, so when Bertha
-  pushes a fix for QC's findings, QC reviews again, until it passes or three
-  reviews have run on the session (`MAX_REVIEW_ROUNDS`). A fix turn that
-  pushes nothing, because Bertha explained a finding was wrong, isn't
-  re-reviewed. After the third round, the button runs another pass.
+  **Code review** on a repo's Metadata tab to have QC review every push to a
+  session's PR automatically.
+- **Every push is reviewed, up to a limit.** A fix can bring its own bugs, so
+  each turn that pushes to the PR (a fix for QC's findings, or anything else
+  Bertha changes after) gets another review, until three have run on the
+  session (`MAX_REVIEW_ROUNDS`). A turn that pushes nothing, because Bertha
+  explained a finding was wrong, isn't reviewed. A fix turn that fails leaves
+  the findings owed, so the next turn is still the fix. When a push isn't
+  reviewed, past the limit or while a review is still running, the chat says
+  so; the button runs another pass.
 
 
 The **Schedules** tab runs a prompt on a cron schedule. Each run starts a
@@ -288,6 +291,14 @@ follows the repo's own grooming rules (a `groom-backlog` skill in
 each issue that needs work to its own worker, keeps authors' words, fixes
 drifted citations, applies the standard labels, closes duplicates, and asks
 questions in comments.
+
+In a session with GitHub tools on, the main agent can't read or change a
+single issue (`get_issue`, `github_get`, `update_issue` and `comment_issue`
+are denied to it in OpenCode's config; the entrypoint sets this from
+`GITHUB_DELEGATE`). It triages from `list_issues`, hands each issue to a
+worker subagent, which has every tool, and closes duplicates. A local model
+told to delegate often read every issue itself instead, filled its context,
+and after a compaction confused one issue with another.
 
 **Built-in skills** ship with Bertha in `skills/`, one folder per skill. At
 startup they're added to the skills library, where they're marked "built in",
@@ -321,7 +332,11 @@ Changes apply directly, so there are guardrails: only the session's repo, no
 deletes or merges, only labels the repo already has, and per-turn limits on
 edits, closures and pushes (Settings → Agent). Every change except a push is
 recorded with the values before it, and the session's **GitHub changes**
-panel can undo a run's changes.
+panel can undo a run's changes. A comment that's nearly the same as one the
+turn already posted on another issue is refused: a comment is about its own
+issue, and a copy means the model lost track of which issue it's on. Triage
+counts a comment as Bertha's by its ID as well as its author, so her
+comments from an earlier GitHub account aren't taken for a person's.
 
 Linking an issue: give an issue number when starting a session, or name one
 plainly in the prompt ("issue 42", an issue URL, or `#42` in a short
@@ -371,6 +386,13 @@ What the agent gets, besides the task:
 Keeping it fast: OpenCode compacts its conversation at the **Working
 context** setting (48k by default) rather than the model's full context,
 and prunes old tool output. Tool output is capped per call.
+
+After a compaction the agent works from a summary alone, so the summary has
+to keep the task. A small local model can write one that doesn't (a copy of
+raw tool output, say), and the agent then asks what to work on. So a plugin
+(`bertha-task.js`, written by the entrypoint) hands every summary the
+session's task word for word, with this turn's message, and asks it to
+name the task under Objective and judge progress against it.
 
 In LM Studio, mixture-of-experts models (like Qwen 35B-A3B) are much faster
 per token than dense ones of similar quality. Load models with the context
@@ -452,6 +474,11 @@ streams the reply back. Anthropic is reached through its own API, which keeps
 prompt caching; the rest through the OpenAI API. Ask sessions, routing and
 note-writing call providers from the host. Wiki builds use local models only.
 
+On a run's last allowed step, OpenCode ends the conversation with an
+assistant note asking for a summary instead of more tools. Newer models
+(Claude Sonnet 5.5, for one) refuse a conversation that ends on an assistant
+message, so the relay sends that note as a user message instead.
+
 When the model that answered isn't the one asked for, as when
 `openrouter/auto` routes a turn, the one the provider names in its reply is
 noted (by the relay for code turns, by the Ask call itself for Ask turns):
@@ -471,9 +498,27 @@ task and says whether it needs light, standard or strong; the turn runs on an
 enabled model in that tier (a loaded local model first, then the cheapest
 hosted one, then a local model that has to be loaded; a hosted model with no
 price comes after priced ones), and the session's model is updated and logged
-with the reason. A turn that failed moves the next one up a tier. Routing
-only changes the model when the tier changes, to avoid reloads. If the
-classifier can't answer, the turn keeps the current model.
+with the reason. A turn that failed moves the next one up a tier from the
+model that failed (not from the classifier's answer) and onto another model
+no weaker than it, where there is one. A short message ("resume", "try
+again") is classified with the session's first message, which says what the
+work is. Routing only changes the model when the tier changes, to avoid
+reloads. If the classifier can't answer, the turn keeps the current model.
+A code turn never goes to a light model: it can't work the agent's tools,
+and its prompt template may not even read a conversation that has used them
+(LM Studio's Llama 3.2 template refuses parallel tool calls). A code turn
+classed light keeps the current model, or takes the cheapest that can do
+it, local first. A turn that fails because the model server couldn't render
+its prompt template is retried on another model.
+
+The turn timeout (Settings > Agent) covers the agent's whole turn: a run
+that's resumed (a continuation) only gets the time left. A turn that ran past
+it is retried once on another model, like one that ran out of steps, and on a
+hosted model when one can take it: the local model was too slow for the
+task, and another local one likely is too. A run whose model thought until it
+hit its output limit without calling a tool or answering isn't resumed, since
+it would only think the same way again; the turn ends and is retried once on
+another model.
 
 Picking a model yourself (on the New session page, or in a session's Model
 selector) pins the session to it, and routing leaves it alone. "Auto" hands

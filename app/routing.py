@@ -6,8 +6,11 @@ model in that tier. Routing never touches a session whose model was pinned by
 the user, and it only changes the model when the tier actually changes, so a
 session doesn't keep reloading models for no reason.
 
-A turn that failed moves the next one up a tier. If the classifier can't be
-reached or can't answer, the turn keeps the session's current model.
+A turn that failed moves the next one up a tier from the model that failed,
+whatever the classifier says, and onto another model where there is one. A
+short follow-up ("resume", "try again") is classified with the task it
+continues. If the classifier can't be reached or can't answer, the turn keeps
+the session's current model.
 """
 
 import json
@@ -27,6 +30,8 @@ logger = logging.getLogger("factory.routing")
 TIERS = ("light", "standard", "strong")
 CLASSIFY_TIMEOUT_SECONDS = 20
 MAX_TASK_CHARS = 1500
+# A message this short is a follow-up ("resume", "try again"), classified with the task it continues.
+FOLLOW_UP_CHARS = 80
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -109,15 +114,30 @@ def classify(settings: Settings, light: dict[str, Any], task: dict[str, Any]) ->
     return tier, reason or "no reason given"
 
 
+def with_task_it_continues(session: dict[str, Any], prompt: str) -> str:
+    """A short follow-up with the session's first message, which says what the
+    work actually is. A longer message stands on its own."""
+    if len(prompt.strip()) > FOLLOW_UP_CHARS or not session.get("id"):
+        return prompt
+    first = next((l["content"] for l in store.list_logs(session["id"]) if l["kind"] == "user_message"), "")
+    if not first.strip() or first.strip() == prompt.strip():
+        return prompt
+    return f"The latest message: {prompt.strip()}\n\nThe task it continues:\n{first}"
+
+
 def eligible_models(task: dict[str, Any], exclude: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """Enabled models that can take this turn. A code turn needs at least the
-    configured context; a model whose context isn't known is let through.
+    configured context (a model whose context isn't known is let through), and
+    a model above the light tier: a light model can't work the agent's tools,
+    and its prompt template may not even read a conversation that has them.
     """
-    minimum = agent_settings.current()["min_code_context"] if task["session_type"] == "code" else 0
+    code = task["session_type"] == "code"
+    minimum = agent_settings.current()["min_code_context"] if code else 0
     return [
         m for m in store.list_models()
         if providers.usable(m)
         and m["key"] not in exclude
+        and not (code and m["tier"] == "light")
         and (m.get("context_length") is None or m["context_length"] >= minimum)
     ]
 
@@ -137,6 +157,8 @@ def route(
     if not settings.routing_enabled or session.get("model_pinned"):
         return current, None
 
+    # Before `current` may be dropped below: a retry excludes the model that failed.
+    failed = current if session.get("last_turn_failed") else None
     registry.refresh_context(settings)
     enabled = eligible_models(task, exclude)
     if current and current["key"] not in {m["key"] for m in enabled}:
@@ -148,13 +170,29 @@ def route(
         fallback = current or pick_model(enabled, None, "strong")
         return fallback, None if fallback is current else "the current model can't take this turn"
 
-    answer = classify(settings, light, {**task, "previous_failed": bool(session.get("last_turn_failed"))})
+    answer = classify(settings, light, {**task, "prompt": with_task_it_continues(session, task["prompt"]),
+                                        "previous_failed": failed is not None})
     if answer is None:
         fallback = current or pick_model(enabled, None, "strong")
         return fallback, None if fallback is current else "the current model can't take this turn"
     tier, reason = answer
-    if session.get("last_turn_failed"):
-        tier = escalate(tier)
-        reason = f"{reason} (the last turn failed, so this one goes up a tier)"
+    if failed:
+        # Up from the model that failed, not from the classifier's guess, and
+        # onto another model: the same one would likely fail the same way.
+        floor = escalate(failed["tier"]) if failed["tier"] in TIERS else "strong"
+        tier = max(escalate(tier), floor, key=TIERS.index)
+        reason = f"{reason} (the last turn failed on {failed['key']}, so this one goes up a tier from it)"
+        # Another model no weaker than the one that failed; failing that, whatever is nearest.
+        rank = TIERS.index(failed["tier"]) if failed["tier"] in TIERS else 0
+        others = [m for m in enabled if m["key"] != failed["key"] and m["tier"] in TIERS
+                  and TIERS.index(m["tier"]) >= rank]
+        chosen = pick_model(others, None, tier) or pick_model(enabled, current, tier)
+        return chosen or current, reason
+    if tier == "light" and task["session_type"] == "code":
+        # No light model can take a code turn, so a light one stays where it
+        # is, or goes to the cheapest that can (local first), not up to the
+        # next tier's price.
+        chosen = current or min(enabled, key=registry.preference, default=None)
+        return chosen, reason
     chosen = pick_model(enabled, current, tier)
     return chosen or current, reason

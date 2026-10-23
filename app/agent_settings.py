@@ -45,8 +45,8 @@ SETTINGS: tuple[Setting, ...] = (
     ),
     Setting(
         key="run_timeout_minutes",
-        label="Run timeout (minutes)",
-        help="Wall-clock limit for one run. A run that exceeds it is stopped.",
+        label="Turn timeout (minutes)",
+        help="Wall-clock limit for the agent's work in one turn, continuations included: each continuation gets only the time left. A turn that runs out is stopped, and retried once on another model.",
         default=15,
         minimum=1,
         maximum=120,
